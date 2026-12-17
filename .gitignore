@@ -1,0 +1,42 @@
+# Local agent/tool metadata; generated from the current host environment.
+.atl/
+
+# Local secrets and environment-specific configuration.
+.env
+.env.*
+!.env.example
+**/secrets/
+**/*credentials*
+
+# Build outputs and package caches.
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+coverage/
+.angular/
+**/bin/
+**/obj/
+TestResults/
+**/TestResults/
+playwright-report/
+test-results/
+
+# Local logs and databases; never commit production or developer data.
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local document storage and upload scratch areas.
+/storage/
+/uploads/
+**/local-storage/
+
+# IDE and OS metadata.
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
