@@ -1,0 +1,89 @@
+name: ${COMPOSE_PROJECT_NAME:?Run sandboxctl to choose a validated workspace project name}
+
+services:
+  workspace:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        OPENCODE_VERSION: "2.6.3"
+        OPENCODE_NPM_SRI: sha512-HPPAYFtAWeoNgLDwrOwIJmfaIJz+cJ+tfbUU2Fq2Cr927E2I2nkPkIAfkMjU+zdUxK2AvGJz6P7FU5wkTAoNAg==
+    image: sandbox-recetas-dev:2.6.3
+    init: true
+    restart: unless-stopped
+    command: ["sleep", "infinity"]
+    user: "10001:10001"
+    working_dir: /workspace
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1777
+      - /home/agent/.cache:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=0750
+    environment:
+      SANDBOX_WORKSPACE_ID: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+      SANDBOX_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:?Run sandboxctl to choose a validated workspace project name}
+      SANDBOX_CODE_VOLUME: /workspace
+      HOME: /home/agent
+      DOTNET_CLI_HOME: /home/agent/.dotnet
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      NUGET_PACKAGES: /home/agent/.nuget/packages
+      NPM_CONFIG_CACHE: /home/agent/.npm
+      XDG_CACHE_HOME: /home/agent/.cache
+      XDG_CONFIG_HOME: /home/agent/.config
+      XDG_DATA_HOME: /home/agent/.local/share
+    volumes:
+      - code:/workspace
+      - npm-cache:/home/agent/.npm
+      - nuget-cache:/home/agent/.nuget/packages
+      - dotnet-home:/home/agent/.dotnet
+      - opencode-config:/home/agent/.config/opencode
+      - opencode-state:/home/agent/.local/share/opencode
+    cpus: 2.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  code:
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+  npm-cache:
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+  nuget-cache:
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+  dotnet-home:
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+  opencode-config:
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}
+  opencode-state:
+    labels:
+      com.las-recetas-de-mama.sandbox: "true"
+      com.las-recetas-de-mama.workspace-id: ${SANDBOX_WORKSPACE_ID:?Run sandboxctl with a validated workspace ID}

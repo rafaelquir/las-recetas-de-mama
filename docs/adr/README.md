@@ -14,7 +14,7 @@ Los ADRs capturan dirección, consecuencias y preguntas abiertas; no prueban que
 | [008](008-workspaces.md) | Aislamiento por Workspaces | Aceptada como requisito; modelo de permisos pendiente |
 | [009](009-ai-multiprovider.md) | IA multiproveedor | Aceptada como dirección |
 | [010](010-document-import.md) | Importación y conservación de originales | Aceptada como requisito |
-| [011](011-docker-sandbox.md) | Sandbox Docker | Propuesta a validar en el entorno de desarrollo |
+| [011](011-docker-sandbox.md) | Sandbox Docker | Compose offline y fast-forward probados en dos workspaces; Orca y backup pendientes |
 | [012](012-testing.md) | Estrategia de testing | Propuesta; runners pendientes |
 | [013](013-secrets.md) | Gestión de secretos | Principios aceptados; mecanismo pendiente |
 | [014](014-internationalization.md) | Internacionalización | Aceptada: ES/EN/FR |

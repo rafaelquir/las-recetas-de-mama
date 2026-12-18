@@ -4,10 +4,10 @@ Este roadmap separa el objetivo de producto de la disponibilidad técnica. No re
 
 | Fase | Épica | Resultado | Historias/tareas | Estado |
 |---|---|---|---|---|
-| 00 | Contexto y auditoría | Requisitos, stack y riesgos identificados | Contexto Engram y revisión del checkout | Parcial; identidad Engram pendiente |
-| 01A | Documentación y arquitectura | Decisiones, módulos, seguridad y plan documentados | F01A-01–05 | Documentos creados; conciliación Engram pendiente |
-| 01B | Resoluciones técnicas | Repo privado y ramas base creados; decisiones de UX, versiones, SQL, OIDC y sandbox restantes | F01B-01–08 | Parcial; GitHub completado |
-| 01C | Sandbox y entorno de desarrollo | Entorno por Workspace/worktree con límites, persistencia, agentes y ciclo de vida probado | F01C-01–06 | Pendiente; recuperación de infraestructura en paralelo |
+| 00 | Contexto e identidad | Proyecto, checkout y memoria de proyecto coherentes | Validación Engram y del clon | Completado; Engram resuelve el proyecto lógico correcto |
+| 01A | Documentación y arquitectura | Decisiones, módulos, seguridad y plan documentados | F01A-01–05 | Completado; documentos y observaciones de proyecto revisados |
+| 01B | Resoluciones técnicas | Repositorio público, ramas base y clon definitivo registrados | F01B-01–08 | Publicación pública completada según confirmación del propietario; clon Orca validado; algunas decisiones técnicas siguen pendientes |
+| 01C | Sandbox y entorno de desarrollo | Entorno por Workspace/worktree con límites, persistencia, agentes y ciclo de vida probado | F01C-01–06 | Compose offline, fast-forward entre commits y aislamiento en dos workspaces probados; Orca y backup/restore pendientes |
 | 02 | Monorepo ejecutable y automatización | Scaffold Angular/.NET, Compose de desarrollo, pruebas base y CI | F02-01–05 | Pendiente |
 | 03 | Identidad y espacios | OIDC, perfiles, Workspaces personales/familiares, miembros y roles | MVP-01–03 | Pendiente |
 | 04 | Receta manual | Crear, editar, consultar, categorizar y buscar | MVP-04–06 | Pendiente; primer flujo vertical |

@@ -25,23 +25,23 @@
 | F01B-03 | Alinear Angular, TypeScript, Node y .NET/EF Core | P0 | Verificación de soporte oficial | Matriz compatible y versiones fijadas para cada entorno | 3–6 h | Pendiente | `ng` ausente; EF CLI global 8.0.10 |
 | F01B-04 | Aprobar estrategia de SQL de desarrollo | P0 | Separación de otros sistemas | Instancia/base exclusiva de recetas, permisos mínimos y backup definidos | 3–6 h | Pendiente | No se ha aprobado una instancia para el producto |
 | F01B-05 | Decidir proveedores OIDC iniciales | P1 | Política de usuarios/Workspace | Proveedor inicial, flujos, claims y salida de usuario documentados | 4–8 h | Pendiente | OIDC es dirección; proveedores no elegidos |
-| F01B-06 | Resolver sandbox sin interferir con la recuperación de infraestructura | P1 | Estado real y autorización de infraestructura | Límites, red, persistencia, agente y aislamiento aprobados | 4–8 h | Pendiente | No provisionar en Fase 01A |
-| F01B-07 | Crear y verificar remoto privado | P0 | F01B-01 | `PRIVATE` confirmado antes de publicar y destino exacto validado | 1–2 h | Completado | `https://github.com/rafaelquir/las-recetas-de-mama`, visibilidad PRIVATE verificada |
-| F01B-08 | Renombrar rama y publicar `main`/`develop` | P0 | F01B-07, commit documental | Hash inicial coincide; default branch `main`; ambas ramas parten del commit documental | 2–4 h | Completado | `main`/`develop` publicados desde `08d6df0eb211`; origin y upstream verificados |
+| F01B-06 | Resolver dirección de sandbox sin interferir con infraestructura compartida | P1 | F01B-01, autorización del propietario | Dirección por workspace con Compose local aprobada; aislamiento efectivo y operación se validan en F01C.2 | 4–8 h | Completado como dirección | Informe F01C.1 aceptado; implementación y pruebas continúan en F01C.2 |
+| F01B-07 | Publicar y verificar el repositorio público | P0 | F01B-01 | Destino exacto y visibilidad pública confirmados por el propietario | 1–2 h | Completado | El propietario confirma `PUBLIC`; no se repiten auditorías históricas |
+| F01B-08 | Mantener ramas de integración y el clon definitivo registrados | P0 | F01B-07, commit documental | Clon autorizado en `develop`, remoto correcto y HEAD inicial coincidente | 2–4 h | Completado | Checkout `develop` limpio en `834c73cc699fb20d3580d6f86389556b747649c8`; registrado en Orca |
 
 ## Fase 01C — Sandbox y entorno de desarrollo
 
-Esta fase no provisiona por sí sola el entorno; el sandbox requiere una aprobación operativa independiente.
-El checklist ampliado por Workspace está en [docs/phase-01c-sandbox-plan.md](docs/phase-01c-sandbox-plan.md) en la rama de integración `develop`.
+Fase 01C.1 de análisis aceptada. Fase 01C.2 implementó el sandbox offline y Fase 01C.2.1 endurece su identidad, integridad, recovery y sincronización. No implica autorización para conectar SQL/Engram, abrir egress, usar credenciales personales ni modificar infraestructura global.
+El checklist ampliado por Workspace está en [docs/phase-01c-sandbox-plan.md](docs/phase-01c-sandbox-plan.md).
 
 | ID | Descripción | Prioridad | Dependencias | Criterios de aceptación | Estimación | Estado | Evidencia |
 |---|---|---|---|---|---:|---|---|
-| F01C-01 | Validar capacidad, modos Orca y límites del host | P0 | F01B-06 | Recursos, acceso, cuotas y riesgos revisados sin tocar recuperación en curso | 4–8 h | Pendiente | Requiere coordinación con recuperación de infraestructura |
-| F01C-02 | Diseñar un sandbox por Workspace/worktree | P0 | F01C-01, ADR-011 | Usuario no root, recursos limitados, red/mounts explícitos y sin Docker socket | 12–24 h | Pendiente | Sin configuración ni contenedores del producto |
-| F01C-03 | Definir persistencia y cachés por proyecto | P0 | F01C-02 | Código persiste al recrear; cachés separadas; eliminación no borra backup | 6–12 h | Pendiente | No se han creado volúmenes |
-| F01C-04 | Integrar agentes y MCP de forma aislada | P1 | F01C-02/03 | OpenCode verificado; Codex/Claude evaluados; sin HOME ni DB global montados | 6–12 h | Pendiente | Resolver autorización/Engram antes de conectar |
-| F01C-05 | Validar barreras de seguridad y límites | P0 | F01C-02–04 | Pruebas de filesystem, red, SQL permitido y recursos; resultados reproducibles | 8–16 h | Pendiente | Sin egress/firewall changes hasta autorización |
-| F01C-06 | Documentar ciclo de vida y recuperación del sandbox | P1 | F01C-02–05 | Crear, detener, recrear y retirar con criterios y backup claros | 4–8 h | Pendiente | No provisionar durante esta fase |
+| F01C-01 | Validar capacidad, modos Orca y límites del host | P0 | F01B-06 | Recursos, acceso, cuotas y riesgos revisados sin tocar infraestructura compartida | 4–8 h | Completado | Análisis F01C.1 aceptado; volver a medir antes/después del build |
+| F01C-02 | Implementar un sandbox por Workspace/worktree | P0 | F01C-01, ADR-011 | Usuario no root, recursos limitados, red/mounts explícitos y sin Docker socket | 12–24 h | Parcial | Compose offline, fast-forward entre commits y aislamiento en dos workspaces probados; Orca pendiente |
+| F01C-03 | Implementar persistencia y cachés por proyecto | P0 | F01C-02 | Código persiste al recrear; cachés separadas; eliminación conserva datos | 6–12 h | Parcial | SHA-256 persistió tras recreación; backup/restore no implementado |
+| F01C-04 | Integrar OpenCode y evaluar MCP aislado | P1 | F01C-02/03 | OpenCode ejecutable sin credenciales; no montar HOME ni DB global | 6–12 h | Parcial | OpenCode probado sin auth; MCP global y otros agentes no instalados/conectados |
+| F01C-05 | Validar barreras de seguridad y límites | P0 | F01C-02–04 | Pruebas reproducibles de filesystem, red y recursos | 8–16 h | Parcial | Un workspace pasó límites/no-red/no-puertos; aislamiento multi-workspace pendiente |
+| F01C-06 | Documentar ciclo de vida y recuperación del sandbox | P1 | F01C-02–05 | Crear, detener, recrear y retirar sin pérdida involuntaria | 4–8 h | Parcial | Seed recovery no destructivo y operación documentados; backup/restore y Orca pendientes |
 
 ## Fase 02 — Monorepo ejecutable y automatización
 
