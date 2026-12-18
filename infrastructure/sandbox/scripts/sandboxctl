@@ -1,0 +1,559 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly repo_root="$(cd -- "$script_dir/../.." && pwd)"
+readonly compose_file="$script_dir/compose.yaml"
+readonly sandbox_code_volume="/workspace"
+readonly public_repo_url="https://github.com/rafaelquir/las-recetas-de-mama.git"
+seed_temp_dir=""
+seed_temp_ref=""
+seed_temp_commit=""
+
+cleanup_seed_temp_dir() {
+  if [[ -n "$seed_temp_ref" ]]; then
+    if git -C "$repo_root" update-ref -d "$seed_temp_ref" "$seed_temp_commit"; then
+      seed_temp_ref=""
+      seed_temp_commit=""
+    else
+      printf 'sandboxctl: could not remove temporary Git ref %s; inspect it before continuing\n' "$seed_temp_ref" >&2
+      return 1
+    fi
+  fi
+  if [[ -n "$seed_temp_dir" ]]; then
+    rm -rf -- "$seed_temp_dir"
+    seed_temp_dir=""
+  fi
+}
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  sandboxctl project-name <workspace-id>
+  sandboxctl config <workspace-id>
+  sandboxctl build <workspace-id>
+  sandboxctl up <workspace-id>
+  sandboxctl seed <workspace-id>
+  sandboxctl recover-seed <workspace-id>
+  sandboxctl status <workspace-id>
+  sandboxctl code-root <workspace-id>
+  sandboxctl sync-status <workspace-id>
+  sandboxctl sync-in <workspace-id> <local-branch-or-commit>
+  sandboxctl export-patch <workspace-id>
+  sandboxctl logs <workspace-id>
+  sandboxctl exec <workspace-id> -- <command> [args...]
+  sandboxctl stop <workspace-id>
+  sandboxctl start <workspace-id>
+  sandboxctl down <workspace-id>
+
+`down` removes only this workspace's container/network. Named volumes are preserved.
+No command deletes persistent volumes.
+USAGE
+}
+
+fail() {
+  printf 'sandboxctl: %s\n' "$1" >&2
+  exit 2
+}
+
+workspace_project_name() {
+  local raw_id="$1"
+  local slug digest
+
+  [[ "$raw_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail 'workspace ID must start with an alphanumeric character and contain only letters, digits, dot, underscore, or hyphen (maximum 64 characters)'
+
+  slug="${raw_id,,}"
+  slug="${slug//./-}"
+  slug="${slug//_/-}"
+  while [[ "$slug" == *--* ]]; do
+    slug="${slug//--/-}"
+  done
+  slug="${slug%-}"
+  slug="${slug:0:24}"
+  digest="$(printf '%s' "$raw_id" | sha256sum | cut -c1-8)"
+  printf 'sandbox-recetas-%s-%s\n' "$slug" "$digest"
+}
+
+compose() {
+  docker compose --project-name "$project_name" --file "$compose_file" "$@"
+}
+
+ensure_image() {
+  local image_name="sandbox-recetas-dev:2.6.3"
+  docker image inspect "$image_name" >/dev/null 2>&1 || fail "image $image_name is missing; run sandboxctl build $workspace_id first"
+}
+
+workspace_code_root() {
+  compose exec --no-TTY workspace sh -eu -c '
+    volume=${SANDBOX_CODE_VOLUME:?sandbox Compose definition did not set the code volume}
+    if [ -e "$volume/.git" ]; then
+      printf "%s\n" "$volume"
+    else
+      printf "%s\n" "$volume/project"
+    fi
+  '
+}
+
+workspace_repo_info() {
+  local code_root="$1"
+  compose exec --no-TTY workspace sh -eu -c '
+    root=$1
+    expected_remote=$2
+    workspace_id=$3
+    project_name=$4
+    [ -e "$root/.git" ] || exit 10
+    top_level="$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" || exit 20
+    [ "$top_level" = "$root" ] || exit 20
+    origin="$(git -C "$root" remote get-url origin 2>/dev/null)" || exit 21
+    [ "$origin" = "$expected_remote" ] || exit 21
+    head="$(git -C "$root" rev-parse --verify "HEAD^{commit}" 2>/dev/null)" || exit 22
+    git -C "$root" fsck --connectivity-only --no-reflogs >/dev/null 2>&1 || exit 23
+    branch="$(git -C "$root" branch --show-current)"
+    [ -n "$branch" ] || branch=detached
+    if [ -n "$(git -C "$root" status --porcelain --untracked-files=all)" ]; then
+      worktree=dirty
+    else
+      worktree=clean
+    fi
+    seed_commit=legacy
+    if [ "$root" = "$SANDBOX_CODE_VOLUME/project" ]; then
+      marker="$root/.git/sandbox-seed-state"
+      [ -f "$marker" ] || exit 24
+      grep -Fxq "workspace_id=$workspace_id" "$marker" || exit 24
+      grep -Fxq "project_name=$project_name" "$marker" || exit 24
+      grep -Fxq "repository=$expected_remote" "$marker" || exit 24
+      seed_commit="$(grep -m1 "^source_commit=" "$marker" | cut -d= -f2-)"
+      printf "%s\n" "$seed_commit" | grep -Eq "^[0-9a-f]{40}([0-9a-f]{24})?$" || exit 24
+      git -C "$root" cat-file -e "${seed_commit}^{commit}" 2>/dev/null || exit 24
+    fi
+    printf "root=%s\nbranch=%s\nhead=%s\nworktree=%s\nseed_commit=%s\n" "$root" "$branch" "$head" "$worktree" "$seed_commit"
+  ' sandbox-repo-info "$code_root" "$public_repo_url" "$workspace_id" "$project_name"
+}
+
+workspace_volume_state() {
+  compose exec --no-TTY workspace sh -eu -c '
+    volume=$1
+    workspace_id=$2
+    project_name=$3
+    repository=$4
+    partial=false
+    for path in "$volume"/.sandbox-seed.*; do
+      [ -e "$path" ] || [ -L "$path" ] || continue
+      [ -d "$path" ] && [ -f "$path/seed-manifest" ] || exit 20
+      grep -Fxq "workspace_id=$workspace_id" "$path/seed-manifest" || exit 20
+      grep -Fxq "project_name=$project_name" "$path/seed-manifest" || exit 20
+      grep -Fxq "repository=$repository" "$path/seed-manifest" || exit 20
+      grep -Eq "^state=(initializing|complete)$" "$path/seed-manifest" || exit 20
+      source_commit="$(grep -m1 "^source_commit=" "$path/seed-manifest" | cut -d= -f2-)"
+      printf "%s\n" "$source_commit" | grep -Eq "^[0-9a-f]{40}([0-9a-f]{24})?$" || exit 20
+      if grep -q "^bundle_sha256=" "$path/seed-manifest"; then
+        bundle_sha256="$(grep -m1 "^bundle_sha256=" "$path/seed-manifest" | cut -d= -f2-)"
+        printf "%s\n" "$bundle_sha256" | grep -Eq "^[0-9a-f]{64}$" || exit 20
+      fi
+      partial=true
+    done
+    for path in "$volume"/* "$volume"/.[!.]* "$volume"/..?*; do
+      [ -e "$path" ] || [ -L "$path" ] || continue
+      case "${path##*/}" in
+        .sandbox-seed.*) ;;
+        *) exit 20 ;;
+      esac
+    done
+    if [ "$partial" = true ]; then
+      printf partial
+    else
+      printf empty
+    fi
+  ' sandbox-volume-state "$sandbox_code_volume" "$workspace_id" "$project_name" "$public_repo_url"
+}
+
+seed_workspace() {
+  local recover="$1"
+  local source_branch source_commit source_state seed_dir code_root info_status source_bundle_sha256
+
+  code_root="$(workspace_code_root)"
+  if workspace_repo_info "$code_root" >/dev/null; then
+    printf 'Workspace already has a valid checkout; preserving it.\n' >&2
+    return 0
+  else
+    info_status=$?
+  fi
+  [[ "$info_status" -eq 10 ]] || fail 'existing checkout is invalid or belongs to a different repository; preserving it for inspection'
+
+  source_state="$(workspace_volume_state)" || fail 'workspace volume contains unrecognized data; preserving it without overwrite'
+  if [[ "$source_state" == partial && "$recover" != true ]]; then
+    fail 'partial seed metadata exists; inspect it and run sandboxctl recover-seed <workspace-id>'
+  fi
+  if [[ "$source_state" == empty && "$recover" == true ]]; then
+    fail 'no partial seed was found; run sandboxctl up <workspace-id> for initial seeding'
+  fi
+
+  source_branch="$(git -C "$repo_root" branch --show-current)" || fail 'could not determine the source branch'
+  [[ -n "$source_branch" ]] || fail 'source checkout is detached; refusing to guess a branch name'
+  git -C "$repo_root" check-ref-format --branch "$source_branch" >/dev/null || fail 'source branch name is invalid'
+  source_commit="$(git -C "$repo_root" rev-parse --verify "HEAD^{commit}")" || fail 'could not resolve the source commit'
+  seed_temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/recetas-sandbox-seed.XXXXXX")" || fail 'could not create isolated temporary seed storage'
+  trap cleanup_seed_temp_dir EXIT
+  git -C "$repo_root" bundle create --quiet "$seed_temp_dir/source.bundle" HEAD || fail 'could not create a source bundle from the committed host ref'
+  source_bundle_sha256="$(sha256sum "$seed_temp_dir/source.bundle" | cut -d' ' -f1)" || fail 'could not hash the source bundle'
+
+  seed_dir="$(compose exec --no-TTY workspace sh -eu -c 'mktemp -d "$SANDBOX_CODE_VOLUME/.sandbox-seed.XXXXXX"')" || fail 'could not create a staging directory inside the workspace volume'
+  compose exec --no-TTY workspace sh -eu -c '
+    stage=$1
+    workspace_id=$2
+    project_name=$3
+    branch=$4
+    commit=$5
+    repository=$6
+    bundle_sha256=$7
+    test ! -e "$SANDBOX_CODE_VOLUME/project"
+    printf "schema=1\nstate=initializing\nworkspace_id=%s\nproject_name=%s\nrepository=%s\nsource_branch=%s\nsource_commit=%s\nbundle_sha256=%s\n" \
+      "$workspace_id" "$project_name" "$repository" "$branch" "$commit" "$bundle_sha256" > "$stage/seed-manifest"
+    cat > /tmp/sandbox-source.bundle
+    actual_sha256="$(sha256sum /tmp/sandbox-source.bundle | cut -d" " -f1)"
+    test "$actual_sha256" = "$bundle_sha256"
+  ' sandbox-seed-transfer "$seed_dir" "$workspace_id" "$project_name" "$source_branch" "$source_commit" "$public_repo_url" "$source_bundle_sha256" < "$seed_temp_dir/source.bundle" || fail 'seed bundle transfer failed; staging data was preserved'
+
+  compose exec --no-TTY workspace sh -eu -c '
+    stage=$1
+    volume=$2
+    branch=$3
+    commit=$4
+    repository=$5
+    workspace_id=$6
+    project_name=$7
+    bundle_sha256=$8
+    verify_repo="$(mktemp -d /tmp/sandbox-bundle-verify.XXXXXX)"
+    trap "rm -rf -- $verify_repo" EXIT
+    git init --bare "$verify_repo" >/dev/null
+    git -C "$verify_repo" bundle verify /tmp/sandbox-source.bundle >/dev/null 2>&1
+    git clone --no-checkout /tmp/sandbox-source.bundle "$stage/project"
+    git -C "$stage/project" checkout -b "$branch" "$commit"
+    git -C "$stage/project" remote set-url origin "$repository"
+    test "$(git -C "$stage/project" rev-parse HEAD)" = "$commit"
+    test "$(git -C "$stage/project" branch --show-current)" = "$branch"
+    test "$(git -C "$stage/project" remote get-url origin)" = "$repository"
+    git -C "$stage/project" fsck --connectivity-only --no-reflogs >/dev/null 2>&1
+    test -z "$(git -C "$stage/project" status --porcelain --untracked-files=all)"
+    git_dir="$(git -C "$stage/project" rev-parse --absolute-git-dir)"
+    marker_tmp="$(mktemp "$git_dir/sandbox-seed-state.XXXXXX")"
+    printf "schema=1\nworkspace_id=%s\nproject_name=%s\nrepository=%s\nsource_branch=%s\nsource_commit=%s\nbundle_sha256=%s\n" \
+      "$workspace_id" "$project_name" "$repository" "$branch" "$commit" "$bundle_sha256" > "$marker_tmp"
+    mv "$marker_tmp" "$git_dir/sandbox-seed-state"
+    printf "schema=1\nstate=complete\nworkspace_id=%s\nproject_name=%s\nrepository=%s\nsource_branch=%s\nsource_commit=%s\nbundle_sha256=%s\n" \
+      "$workspace_id" "$project_name" "$repository" "$branch" "$commit" "$bundle_sha256" > "$stage/seed-manifest"
+    test ! -e "$volume/project"
+    mv --no-clobber --no-target-directory "$stage/project" "$volume/project"
+    test ! -e "$stage/project" || { printf "workspace project path was created concurrently; preserving both paths\n" >&2; exit 42; }
+    rm -f /tmp/sandbox-source.bundle
+    rm -rf -- "$verify_repo"
+    trap - EXIT
+    git -C "$volume/project" rev-parse HEAD
+  ' sandbox-seed-activate "$seed_dir" "$sandbox_code_volume" "$source_branch" "$source_commit" "$public_repo_url" "$workspace_id" "$project_name" "$source_bundle_sha256" || fail 'seed validation or activation failed; staging data was preserved'
+
+  cleanup_seed_temp_dir
+  trap - EXIT
+}
+
+promote_completed_seed() {
+  compose exec --no-TTY workspace sh -eu -c '
+    volume=$1
+    workspace_id=$2
+    project_name=$3
+    repository=$4
+    test ! -e "$volume/project" || exit 20
+    found=false
+    for stage in "$volume"/.sandbox-seed.*; do
+      [ -d "$stage" ] && [ -f "$stage/seed-manifest" ] || continue
+      state="$(grep -m1 "^state=" "$stage/seed-manifest" | cut -d= -f2-)"
+      [ "$state" = complete ] || continue
+      found=true
+      grep -Fxq "workspace_id=$workspace_id" "$stage/seed-manifest" || exit 21
+      grep -Fxq "project_name=$project_name" "$stage/seed-manifest" || exit 21
+      grep -Fxq "repository=$repository" "$stage/seed-manifest" || exit 21
+      project="$stage/project"
+      [ -e "$project/.git" ] || exit 21
+      top_level="$(git -C "$project" rev-parse --show-toplevel 2>/dev/null)" || exit 21
+      [ "$top_level" = "$project" ] || exit 21
+      [ "$(git -C "$project" remote get-url origin)" = "$repository" ] || exit 21
+      source_commit="$(grep -m1 "^source_commit=" "$stage/seed-manifest" | cut -d= -f2-)"
+      source_branch="$(grep -m1 "^source_branch=" "$stage/seed-manifest" | cut -d= -f2-)"
+      [ "$(git -C "$project" rev-parse HEAD)" = "$source_commit" ] || exit 21
+      [ "$(git -C "$project" branch --show-current)" = "$source_branch" ] || exit 21
+      git -C "$project" fsck --connectivity-only --no-reflogs >/dev/null 2>&1 || exit 21
+      test -z "$(git -C "$project" status --porcelain --untracked-files=all)" || exit 21
+      git_dir="$(git -C "$project" rev-parse --absolute-git-dir)"
+      grep -Fxq "workspace_id=$workspace_id" "$git_dir/sandbox-seed-state" || exit 21
+      grep -Fxq "project_name=$project_name" "$git_dir/sandbox-seed-state" || exit 21
+      grep -Fxq "repository=$repository" "$git_dir/sandbox-seed-state" || exit 21
+      mv --no-clobber --no-target-directory "$project" "$volume/project"
+      test ! -e "$project" || exit 22
+      printf "promoted_commit=%s\n" "$source_commit"
+      exit 0
+    done
+    [ "$found" = false ] || exit 21
+    exit 10
+  ' sandbox-promote-seed "$sandbox_code_volume" "$workspace_id" "$project_name" "$public_repo_url"
+}
+
+recover_seed_workspace() {
+  local code_root info_status volume_state promote_status
+  ensure_image
+  compose up --detach --no-build workspace
+  code_root="$(workspace_code_root)"
+  if workspace_repo_info "$code_root" >/dev/null; then
+    printf 'Workspace checkout is already valid; no recovery or overwrite was needed.\n'
+    return 0
+  else
+    info_status=$?
+  fi
+  [[ "$info_status" -eq 10 ]] || fail 'existing checkout is invalid or belongs to a different repository; preserving it for inspection'
+  volume_state="$(workspace_volume_state)" || fail 'workspace volume contains unrecognized data; no cleanup was attempted'
+  [[ "$volume_state" == partial ]] || fail 'no marked partial seed exists; use sandboxctl up for initial seeding'
+  if promote_completed_seed; then
+    printf 'Recovered a fully validated staged checkout; staging metadata was preserved.\n'
+    return 0
+  else
+    promote_status=$?
+  fi
+  [[ "$promote_status" -eq 10 ]] || fail 'completed staging failed validation; its content was preserved for inspection'
+  printf 'Partial staging preserved; seeding a new verified staging directory.\n' >&2
+  if ! (seed_workspace true); then
+    compose stop workspace >/dev/null || true
+    fail 'seed recovery failed; container stopped and all staging data preserved'
+  fi
+  workspace_repo_info "$(workspace_code_root)" >/dev/null || fail 'recovered seed did not pass post-recovery validation'
+}
+
+start_workspace() {
+  local code_root info_status
+  ensure_image
+  compose up --detach --no-build workspace
+  code_root="$(workspace_code_root)"
+  if workspace_repo_info "$code_root" >/dev/null; then
+    return 0
+  else
+    info_status=$?
+  fi
+  compose stop workspace >/dev/null || true
+  [[ "$info_status" -eq 10 ]] || fail 'workspace checkout is invalid; container stopped and its volume was preserved'
+  fail 'workspace has no validated checkout; use sandboxctl up to seed it or recover-seed for marked partial data'
+}
+
+host_ref_to_commit() {
+  local ref="$1"
+  local containing_refs
+  if [[ "$ref" =~ ^[0-9a-f]{40}$ || "$ref" =~ ^[0-9a-f]{64}$ ]]; then
+    git -C "$repo_root" cat-file -e "${ref}^{commit}" 2>/dev/null || fail 'requested commit is not present in the authorized local repository'
+    containing_refs="$(git -C "$repo_root" for-each-ref --contains="$ref" --format='%(refname)' refs/heads refs/tags)" || fail 'could not verify whether the requested commit is reachable from a local branch or tag'
+    [[ -n "$containing_refs" ]] || fail 'commit is not reachable from a local branch or tag; refusing to sync'
+    printf '%s\n' "$ref"
+    return 0
+  fi
+  git -C "$repo_root" check-ref-format --branch "$ref" >/dev/null || fail 'reference must be a local branch name or full commit hash'
+  git -C "$repo_root" rev-parse --verify "refs/heads/${ref}^{commit}"
+}
+
+sync_workspace_from_host() {
+  local ref="$1"
+  local commit code_root info worktree source_ref
+  commit="$(host_ref_to_commit "$ref")"
+  code_root="$(workspace_code_root)"
+  info="$(workspace_repo_info "$code_root")" || fail 'workspace checkout is invalid; refusing to sync'
+  worktree="$(printf '%s\n' "$info" | awk -F= '$1 == "worktree" {print $2}')"
+  [[ "$worktree" == clean ]] || fail 'workspace has local changes; review/export them before sync-in'
+
+  seed_temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/recetas-sandbox-sync.XXXXXX")"
+  trap cleanup_seed_temp_dir EXIT
+  seed_temp_ref="refs/sandboxctl/sync/${seed_temp_dir##*.}"
+  seed_temp_commit="$commit"
+  git -C "$repo_root" update-ref "$seed_temp_ref" "$commit" "" || fail 'could not create an isolated temporary ref for the requested commit'
+  source_ref="$seed_temp_ref"
+  git -C "$repo_root" bundle create --quiet "$seed_temp_dir/host.bundle" "$source_ref" || fail 'could not create a bundle for the requested local ref'
+  compose exec --no-TTY workspace sh -eu -c 'cat > /tmp/sandbox-host-update.bundle' < "$seed_temp_dir/host.bundle"
+  compose exec --no-TTY workspace sh -eu -c '
+    root=$1
+    repository=$2
+    target=$3
+    bundle_ref=$4
+    bundle=/tmp/sandbox-host-update.bundle
+    trap "rm -f -- $bundle" EXIT
+    test "$(git -C "$root" remote get-url origin)" = "$repository"
+    test -z "$(git -C "$root" status --porcelain --untracked-files=all)"
+    git -C "$root" bundle verify "$bundle" >/dev/null 2>&1
+    git -c core.hooksPath=/dev/null -C "$root" fetch --no-tags "$bundle" "$bundle_ref"
+    bundle_head="$(git -C "$root" rev-parse --verify "FETCH_HEAD^{commit}")"
+    test "$bundle_head" = "$target"
+    if [ "$(git -C "$root" rev-parse HEAD)" != "$target" ]; then
+      git -C "$root" merge-base --is-ancestor HEAD "$target" || { printf "non-fast-forward sync refused\n" >&2; exit 40; }
+      git -c core.hooksPath=/dev/null -C "$root" merge --ff-only --no-edit "$target"
+    fi
+    test "$(git -C "$root" rev-parse HEAD)" = "$target"
+    test -z "$(git -C "$root" status --porcelain --untracked-files=all)"
+    printf "synced_commit=%s\n" "$target"
+  ' sandbox-sync-in "$code_root" "$public_repo_url" "$commit" "$source_ref"
+  trap - EXIT
+  cleanup_seed_temp_dir || fail 'sync completed but its temporary Git ref could not be removed'
+}
+
+export_workspace_patch() {
+  local code_root="$1"
+  compose exec --no-TTY workspace bash -euo pipefail -c '
+    root=$1
+    repository=$2
+    test "$(git -C "$root" remote get-url origin)" = "$repository"
+    temp_index="$(mktemp /tmp/sandbox-export-index.XXXXXX)"
+    trap "rm -f -- $temp_index" EXIT
+    export GIT_INDEX_FILE="$temp_index"
+    git -C "$root" read-tree HEAD
+    mapfile -d "" -t untracked < <(git -C "$root" ls-files --others --exclude-standard -z)
+    for path in "${untracked[@]}"; do
+      case "$path" in
+        .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_*|*/id_*|known_hosts|*/known_hosts|secrets/*|*/secrets/*)
+          printf "refusing to export a sensitive-looking path\n" >&2
+          exit 41
+          ;;
+      esac
+      git -C "$root" -c core.hooksPath=/dev/null add --intent-to-add -- "$path"
+    done
+    mapfile -d "" -t changed < <(git -C "$root" diff --name-only -z HEAD --)
+    for path in "${changed[@]}"; do
+      case "$path" in
+        .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_*|*/id_*|known_hosts|*/known_hosts|secrets/*|*/secrets/*)
+          printf "refusing to export a sensitive-looking path\n" >&2
+          exit 41
+          ;;
+      esac
+    done
+    git -C "$root" -c core.hooksPath=/dev/null -c diff.external= diff --binary --no-ext-diff --no-color HEAD --
+  ' sandbox-export-patch "$code_root" "$public_repo_url"
+}
+[[ $# -ge 1 ]] || { usage >&2; exit 2; }
+command="$1"
+shift
+
+if [[ "$command" == project-name ]]; then
+  [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+  workspace_project_name "$1"
+  exit 0
+fi
+
+[[ $# -ge 1 ]] || { usage >&2; exit 2; }
+workspace_id="$1"
+shift
+project_name="$(workspace_project_name "$workspace_id")"
+export COMPOSE_PROJECT_NAME="$project_name"
+export SANDBOX_WORKSPACE_ID="$workspace_id"
+
+case "$command" in
+  config)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    compose config --format json
+    ;;
+  build)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    compose build --pull workspace
+    ;;
+  up)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    ensure_image
+    compose up --detach --no-build workspace
+    code_root="$(workspace_code_root)"
+    if workspace_repo_info "$code_root" >/dev/null; then
+      :
+    else
+      info_status=$?
+      if [[ "$info_status" -ne 10 ]]; then
+        compose stop workspace >/dev/null || true
+        fail 'existing checkout is invalid; container stopped and persistent volume preserved'
+      fi
+      if ! (seed_workspace false); then
+        compose stop workspace >/dev/null || true
+        fail 'source checkout could not be seeded; container stopped and persistent volume preserved'
+      fi
+    fi
+    ;;
+  seed)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    ensure_image
+    compose up --detach --no-build workspace
+    if ! (seed_workspace false); then
+      compose stop workspace >/dev/null || true
+      fail 'source checkout could not be seeded; container stopped and persistent volume preserved'
+    fi
+    ;;
+  recover-seed)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    recover_seed_workspace
+    ;;
+  status)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    compose ps
+    if [[ -n "$(compose ps --quiet workspace)" ]]; then
+      code_root="$(workspace_code_root)"
+      if info="$(workspace_repo_info "$code_root")"; then
+        printf '%s\n' "$info"
+      else
+        info_status=$?
+        if [[ "$info_status" -eq 10 ]]; then
+          printf 'checkout=missing\nvolume_state=%s\n' "$(workspace_volume_state)"
+        else
+          printf 'checkout=invalid\nvalidation_exit=%s\n' "$info_status"
+        fi
+      fi
+    fi
+    ;;
+  code-root)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    code_root="$(workspace_code_root)"
+    workspace_repo_info "$code_root" >/dev/null || fail 'workspace checkout is invalid'
+    printf '%s\n' "$code_root"
+    ;;
+  sync-status)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    code_root="$(workspace_code_root)"
+    info="$(workspace_repo_info "$code_root")" || fail 'workspace checkout is invalid; refusing to report sync status'
+    printf '%s\n' "$info"
+    printf 'host_branch=%s\nhost_head=%s\nhost_worktree=%s\n' \
+      "$(git -C "$repo_root" branch --show-current)" \
+      "$(git -C "$repo_root" rev-parse --verify 'HEAD^{commit}')" \
+      "$(if [[ -n "$(git -C "$repo_root" status --porcelain=v1 --untracked-files=all)" ]]; then printf dirty; else printf clean; fi)"
+    ;;
+  sync-in)
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    sync_workspace_from_host "$1"
+    ;;
+  export-patch)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    code_root="$(workspace_code_root)"
+    workspace_repo_info "$code_root" >/dev/null || fail 'workspace checkout is invalid; refusing to export'
+    export_workspace_patch "$code_root"
+    ;;
+  logs)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    compose logs --tail 100 workspace
+    ;;
+  exec)
+    [[ $# -ge 2 && "$1" == -- ]] || { usage >&2; exit 2; }
+    shift
+    code_root="$(workspace_code_root)"
+    workspace_repo_info "$code_root" >/dev/null || fail 'workspace checkout is invalid; refusing to execute a command'
+    compose exec --workdir "$code_root" workspace "$@"
+    ;;
+  stop)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    compose stop workspace
+    ;;
+  start)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    start_workspace
+    ;;
+  down)
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+    compose down --remove-orphans
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

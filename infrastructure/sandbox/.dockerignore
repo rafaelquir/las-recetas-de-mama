@@ -1,0 +1,12 @@
+**/.git
+**/.env
+**/.env.*
+**/id_*
+**/*.key
+**/*.pem
+**/known_hosts
+**/secrets/**
+**/tests/**
+**/compose.yaml
+**/README.md
+**/scripts/**
